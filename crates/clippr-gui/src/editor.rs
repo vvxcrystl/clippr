@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use clippr_core::clip::{AudioTrackKind, ClipMeta};
-use clippr_core::edit::{self, ExportRequest, TrackGain};
+use clippr_core::edit::{self, ExportRequest, ShareRequest, TrackGain, DISCORD_MAX_BYTES};
 use gtk::{gdk, gio, glib};
 
 use crate::state::State;
@@ -161,6 +161,11 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
     save_new.add_css_class("pill");
     let replace = gtk::Button::with_label("Replace original");
     replace.add_css_class("pill");
+    let share_discord = gtk::Button::with_label("Share for Discord (<15 MB)");
+    share_discord.add_css_class("pill");
+    share_discord.set_tooltip_text(Some(
+        "Compress to under 15 MB with a single combined audio track and copy the file",
+    ));
     let progress = gtk::ProgressBar::builder().show_text(true).visible(false).build();
     let cancel = gtk::Button::with_label("Cancel");
     cancel.add_css_class("pill");
@@ -172,6 +177,7 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
         .build();
     export_buttons.append(&save_new);
     export_buttons.append(&replace);
+    export_buttons.append(&share_discord);
     export_buttons.append(&progress);
     export_buttons.append(&cancel);
 
@@ -210,6 +216,7 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
     favorite.add_css_class("flat");
     let menu = gio::Menu::new();
     menu.append(Some("Copy file"), Some("clip.copy"));
+    menu.append(Some("Copy for Discord (<15 MB)"), Some("clip.share-discord"));
     menu.append(Some("Open in video player"), Some("clip.open"));
     menu.append(Some("Show in folder"), Some("clip.folder"));
     let danger = gio::Menu::new();
@@ -535,6 +542,12 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
         actions.add_action(&copy);
     }
     {
+        let share_discord = share_discord.clone();
+        let action = gio::SimpleAction::new("share-discord", None);
+        action.connect_activate(move |_, _| share_discord.emit_clicked());
+        actions.add_action(&action);
+    }
+    {
         let path = video_path.clone();
         let page = page.clone();
         let open = gio::SimpleAction::new("open", None);
@@ -579,8 +592,13 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
         let timeline = timeline.clone();
         let clip = clip.clone();
         let precise_row = precise_row.clone();
-        let (progress, cancel, save_new, replace) =
-            (progress.clone(), cancel.clone(), save_new.clone(), replace.clone());
+        let (progress, cancel, save_new, replace, share_discord) = (
+            progress.clone(),
+            cancel.clone(),
+            save_new.clone(),
+            replace.clone(),
+            share_discord.clone(),
+        );
         let cancel_flag = cancel_flag.clone();
         let exporting = exporting.clone();
         let page = page.clone();
@@ -602,8 +620,13 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
             let run = {
                 let state = state.clone();
                 let toasts = toasts.clone();
-                let (progress, cancel, save_new, replace) =
-                    (progress.clone(), cancel.clone(), save_new.clone(), replace.clone());
+                let (progress, cancel, save_new, replace, share_discord) = (
+                    progress.clone(),
+                    cancel.clone(),
+                    save_new.clone(),
+                    replace.clone(),
+                    share_discord.clone(),
+                );
                 let cancel_flag = cancel_flag.clone();
                 let exporting = exporting.clone();
                 let page = page.clone();
@@ -616,6 +639,7 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
                     }
                     save_new.set_visible(false);
                     replace.set_visible(false);
+                    share_discord.set_visible(false);
                     progress.set_visible(true);
                     progress.set_fraction(0.0);
                     progress.set_text(Some("Exporting"));
@@ -643,8 +667,13 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
                     let cancel_flag = cancel_flag.clone();
                     let exporting = exporting.clone();
                     let page = page.clone();
-                    let (progress, cancel, save_new, replace) =
-                        (progress.clone(), cancel.clone(), save_new.clone(), replace.clone());
+                    let (progress, cancel, save_new, replace, share_discord) = (
+                        progress.clone(),
+                        cancel.clone(),
+                        save_new.clone(),
+                        replace.clone(),
+                        share_discord.clone(),
+                    );
                     let refresh_tools = refresh_tools.clone();
                     glib::spawn_future_local(async move {
                         let result = worker
@@ -659,6 +688,7 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
                         cancel.set_visible(false);
                         save_new.set_visible(true);
                         replace.set_visible(true);
+                        share_discord.set_visible(true);
                         refresh_tools();
                         match result {
                             Ok(new_clip) => {
@@ -692,6 +722,104 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay, clip: ClipMeta) -> a
             } else {
                 run();
             }
+        });
+    }
+    {
+        let track_controls = track_controls.clone();
+        let state = state.clone();
+        let toasts = toasts.clone();
+        let timeline = timeline.clone();
+        let clip = clip.clone();
+        let (progress, cancel, save_new, replace, share_discord_btn) = (
+            progress.clone(),
+            cancel.clone(),
+            save_new.clone(),
+            replace.clone(),
+            share_discord.clone(),
+        );
+        let cancel_flag = cancel_flag.clone();
+        let exporting = exporting.clone();
+        let page = page.clone();
+        let refresh_tools = refresh_tools.clone();
+        share_discord.connect_clicked(move |_| {
+            if exporting.get() {
+                return;
+            }
+            let src = clip.borrow().clone();
+            let req = ShareRequest {
+                source_id: src.id,
+                keep: timeline.parts(),
+                track_gains: gains(&track_controls),
+                max_bytes: DISCORD_MAX_BYTES,
+                output_path: None,
+            };
+            exporting.set(true);
+            save_new.set_visible(false);
+            replace.set_visible(false);
+            share_discord_btn.set_visible(false);
+            progress.set_visible(true);
+            progress.set_fraction(0.0);
+            progress.set_text(Some("Compressing for Discord"));
+            cancel.set_visible(true);
+            let flag = Arc::new(AtomicBool::new(false));
+            *cancel_flag.borrow_mut() = Some(flag.clone());
+
+            let (tx, rx) = async_channel::unbounded::<f32>();
+            let lib = state.library();
+            let worker = gio::spawn_blocking(move || {
+                let mut report = |p: f32| {
+                    let _ = tx.send_blocking(p);
+                };
+                edit::share(&lib, &req, &mut report, &flag)
+            });
+            let progress_ui = progress.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(p) = rx.recv().await {
+                    progress_ui.set_fraction(p.clamp(0.0, 1.0) as f64);
+                    progress_ui.set_text(Some(&format!("Compressing {:.0}%", p * 100.0)));
+                }
+            });
+            let toasts = toasts.clone();
+            let cancel_flag = cancel_flag.clone();
+            let exporting = exporting.clone();
+            let page = page.clone();
+            let (progress, cancel, save_new, replace, share_discord_btn) = (
+                progress.clone(),
+                cancel.clone(),
+                save_new.clone(),
+                replace.clone(),
+                share_discord_btn.clone(),
+            );
+            let refresh_tools = refresh_tools.clone();
+            glib::spawn_future_local(async move {
+                let result = worker
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("export panicked")));
+                let cancelled = cancel_flag
+                    .borrow_mut()
+                    .take()
+                    .is_some_and(|f| f.load(Ordering::Relaxed));
+                exporting.set(false);
+                progress.set_visible(false);
+                cancel.set_visible(false);
+                save_new.set_visible(true);
+                replace.set_visible(true);
+                share_discord_btn.set_visible(true);
+                refresh_tools();
+                match result {
+                    Ok(shared) => {
+                        let copied = util::copy_file(&page, &shared.path);
+                        let msg = if copied {
+                            format!("Copied for Discord ({})", util::size(shared.size_bytes))
+                        } else {
+                            format!("Ready for Discord ({})", util::size(shared.size_bytes))
+                        };
+                        toasts.add_toast(util::toast_with_folder(&page, &msg, &shared.path));
+                    }
+                    Err(_) if cancelled => toasts.add_toast(util::toast("Discord export cancelled")),
+                    Err(e) => toasts.add_toast(util::toast(&format!("Discord export failed: {e}"))),
+                }
+            });
         });
     }
     {

@@ -23,6 +23,7 @@ use crate::{
 
 pub struct Capture {
     pub pipeline: gst::Pipeline,
+    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
     audio: Option<crate::audio::ApplicationAudio>,
     pub screen: Option<Screen>,
     pub encoder: String,
@@ -30,17 +31,66 @@ pub struct Capture {
     pub height: u32,
     pub codec: String,
 }
-impl Drop for Capture {
-    fn drop(&mut self) {
-        self.audio.take();
-        let _ = self.pipeline.set_state(gst::State::Null);
-        if let Some(bus) = self.pipeline.bus() {
-            bus.unset_sync_handler();
+
+struct StreamHealth {
+    expected: u8,
+    seen: AtomicU8,
+    ready: AtomicBool,
+    generation: u64,
+    events: mpsc::UnboundedSender<CaptureEvent>,
+}
+
+impl StreamHealth {
+    fn packet(&self, audio: Option<usize>, keyframe: bool) {
+        let flag = 1 << audio.map_or(0, |i| i + 1);
+        let seen = self.seen.fetch_or(flag, Ordering::Relaxed) | flag;
+        if seen != self.expected {
+            return;
         }
-        self.screen.take();
+        let event = if !self.ready.swap(true, Ordering::Relaxed) {
+            Some(CaptureEvent::Ready(self.generation))
+        } else if audio.is_none() && keyframe {
+            // One event per GOP, only after every enabled encoder made progress.
+            // A silent source still encodes silence; a stalled encoder does not.
+            self.seen.store(0, Ordering::Relaxed);
+            Some(CaptureEvent::Progress(self.generation))
+        } else {
+            None
+        };
+        if let Some(event) = event {
+            let _ = self.events.send(event);
+        }
     }
 }
 
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let pipeline = self.pipeline.clone();
+        let audio = self.audio.take();
+        let screen = self.screen.take();
+        let lifecycle = self.lifecycle.take();
+        // State changes and audio-thread joins can block in the media stack. Keep
+        // them off the IPC/tray runtime, and release the next capture only afterward.
+        let teardown = move || {
+            let _ = pipeline.set_state(gst::State::Null);
+            drop(audio);
+            if let Some(bus) = pipeline.bus() {
+                bus.unset_sync_handler();
+            }
+            drop(pipeline);
+            drop(screen);
+            drop(lifecycle);
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(teardown);
+        } else {
+            teardown();
+        }
+    }
+}
+
+// Capture owns the lifecycle guard until background teardown has finished.
+#[allow(clippy::too_many_arguments)]
 pub fn build(
     config: &Config,
     screen: Option<Screen>,
@@ -49,6 +99,7 @@ pub fn build(
     ring: Arc<Mutex<Ring>>,
     events: mpsc::UnboundedSender<CaptureEvent>,
     generation: u64,
+    lifecycle: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Capture> {
     let fps = config.video.fps;
     let (source_width, source_height) = screen
@@ -101,10 +152,10 @@ pub fn build(
     } else {
         let screen = screen.as_ref().context("no portal source")?;
         format!(
-            "pipewiresrc name=screen fd={} path={} do-timestamp=true on-disconnect=error keepalive-time={} ! {} ! ",
+            "pipewiresrc name=screen fd={} path={} do-timestamp=true provide-clock=false on-disconnect=error keepalive-time={} ! {} ! ",
             screen.fd.as_raw_fd(),
             screen.node,
-            (1000 / fps).max(1),
+            1000u32.div_ceil(fps),
             if software {
                 format!("video/x-raw,max-framerate={fps}/1")
             } else {
@@ -125,7 +176,8 @@ pub fn build(
             bitrate * 2,
             if codec == Codec::Av1 { "hierarchical-level=1" } else { "b-frames=0" })
     };
-    let mut description = format!("{source}{convert}{parser} ! {caps} ! appsink name=video sync=false enable-last-sample=false max-buffers=8");
+    // Live capture needs no sink preroll, which can wait forever on an idle input.
+    let mut description = format!("{source}{convert}{parser} ! {caps} ! appsink name=video sync=false async=false enable-last-sample=false max-buffers=8");
     let tracks = config.audio.source_tracks();
     crate::lock(&ring).configure_audio(&tracks);
     let aac = if gst::ElementFactory::find("fdkaacenc").is_some() {
@@ -140,7 +192,7 @@ pub fn build(
         } else {
             config.audio.bitrate_kbps * 1000
         };
-        let tail = format!("audioconvert ! audioresample ! audio/x-raw,rate=48000,channels={channels} ! {aac} bitrate={bitrate} ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio{i} sync=false enable-last-sample=false max-buffers=16");
+        let tail = format!("audioconvert ! audioresample ! audio/x-raw,rate=48000,channels={channels} ! {aac} bitrate={bitrate} ! audio/mpeg,mpegversion=4,stream-format=raw ! appsink name=audio{i} sync=false async=false enable-last-sample=false max-buffers=16");
         if test {
             let frequency = match kind {
                 AudioTrackKind::Mic => 660,
@@ -157,21 +209,18 @@ pub fn build(
             // A permanent silent input anchors the timeline even when every app is
             // gone. Dynamic taps inherit this pipeline's clock and base time.
             description.push_str(&format!(" audiomixer name={name}_mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! {tail} audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! {name}_mix."));
-        } else if kind == AudioTrackKind::Mic {
-            description.push_str(&format!(
-                " pipewiresrc name=mic do-timestamp=true provide-clock=false ! {tail}"
-            ));
-        } else if config.audio.capture_desktop && config.audio.capture_mic {
-            description.push_str(&format!(" audiomixer name=mix output-buffer-duration=21333333 ! {tail} pipewiresrc name=desktop do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! mix. pipewiresrc name=mic do-timestamp=true ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 ! mix."));
         } else {
-            let source = if config.audio.capture_desktop {
-                "desktop"
+            // Native microphone taps can disappear independently. Silence keeps
+            // both separate Mic and legacy Mix encoding on the capture timeline.
+            let name = if kind == AudioTrackKind::Mic {
+                "mic_mix"
             } else {
-                "mic"
+                "mix"
             };
-            description.push_str(&format!(
-                " pipewiresrc name={source} do-timestamp=true ! {tail}"
-            ));
+            description.push_str(&format!(" audiomixer name={name} force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! {tail} audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! {name}."));
+            if kind == AudioTrackKind::Mix && config.audio.capture_desktop {
+                description.push_str(" pipewiresrc name=desktop do-timestamp=true provide-clock=false ! audioconvert ! audioresample ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! mix.");
+            }
         }
     }
 
@@ -181,6 +230,7 @@ pub fn build(
         .map_err(|_| anyhow::anyhow!("capture is not a pipeline"))?;
     let mut capture = Capture {
         audio: None,
+        lifecycle: Some(lifecycle),
         pipeline,
         screen,
         encoder: encoder.into(),
@@ -227,14 +277,13 @@ pub fn build(
                 .build(),
         );
     }
-    if let Some(mic) = capture.pipeline.by_name("mic") {
-        if let Some(device) = config.audio.mic_device.as_deref().filter(|s| !s.is_empty()) {
-            mic.set_property("target-object", device);
-        }
-    }
-    let streams_ready = Arc::new(AtomicU8::new(0));
-    let reported_ready = Arc::new(AtomicBool::new(false));
-    let expected = (1u8 << (tracks.len() + 1)) - 1;
+    let health = Arc::new(StreamHealth {
+        expected: (1u8 << (tracks.len() + 1)) - 1,
+        seen: AtomicU8::new(0),
+        ready: AtomicBool::new(false),
+        generation,
+        events: events.clone(),
+    });
     let streams = std::iter::once(("video".to_owned(), None))
         .chain((0..tracks.len()).map(|i| (format!("audio{i}"), Some(i))));
     for (name, audio) in streams {
@@ -246,9 +295,7 @@ pub fn build(
             .downcast::<app::AppSink>()
             .map_err(|_| anyhow::anyhow!("{name} is not an appsink"))?;
         let ring = ring.clone();
-        let events = events.clone();
-        let ready = reported_ready.clone();
-        let streams_ready = streams_ready.clone();
+        let health = health.clone();
         sink.set_callbacks(
             app::AppSinkCallbacks::builder()
                 .new_sample(move |sink| {
@@ -280,14 +327,7 @@ pub fn build(
                         caps,
                         audio,
                     );
-                    if !ready.load(Ordering::Relaxed) {
-                        let flag = 1 << audio.map_or(0, |i| i + 1);
-                        let seen = streams_ready.fetch_or(flag, Ordering::Relaxed) | flag;
-                        if seen == expected && !ready.swap(true, Ordering::Relaxed) {
-                            tracing::debug!(%caps, "all encoded capture streams ready");
-                            let _ = events.send(CaptureEvent::Ready(generation));
-                        }
-                    }
+                    health.packet(audio, keyframe);
                     Ok(gst::FlowSuccess::Ok)
                 })
                 .build(),
@@ -349,7 +389,10 @@ pub fn build(
         }
         gst::PadProbeReturn::Ok
     });
-    if !test && config.audio.separate_tracks && config.audio.capture_desktop {
+    if !test
+        && (config.audio.capture_mic
+            || (config.audio.separate_tracks && config.audio.capture_desktop))
+    {
         let events = events.clone();
         capture.audio = Some(crate::audio::ApplicationAudio::start(
             &capture.pipeline,
@@ -396,4 +439,41 @@ pub fn build(
         .set_state(gst::State::Playing)
         .context("starting capture pipeline")?;
     Ok(capture)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "requires an isolated XDG environment and screen portal permission"]
+    async fn portal_capture_starts_and_stops() -> Result<()> {
+        gst::init()?;
+        let config = Config::load()?;
+        crate::portal::prepare_identity()?;
+        let screen = crate::portal::screen(&config).await?;
+        let ring = Arc::new(Mutex::new(Ring::new(5)));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
+        let capture = build(
+            &config,
+            Some(screen),
+            false,
+            false,
+            ring.clone(),
+            tx,
+            1,
+            lifecycle.clone().lock_owned().await,
+        )?;
+        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await? {
+            Some(CaptureEvent::Ready(1)) => (),
+            Some(CaptureEvent::Failed(_, error, _)) => anyhow::bail!(error),
+            _ => anyhow::bail!("capture did not become ready"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        crate::lock(&ring).snapshot(1)?;
+        drop(capture);
+        drop(tokio::time::timeout(std::time::Duration::from_secs(5), lifecycle.lock()).await?);
+        Ok(())
+    }
 }

@@ -3,6 +3,9 @@ mod capture;
 mod focus;
 mod ipc;
 mod portal;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 mod ring;
 mod save;
 mod toast;
@@ -27,6 +30,7 @@ use tokio::{
     time::Instant,
 };
 use tracing::{info, warn};
+use recovery::{SetupError, CAPTURE_TIMEOUT};
 
 enum Message {
     Request(Box<Request>, oneshot::Sender<Response>),
@@ -35,19 +39,16 @@ enum Message {
         activation_token: Option<String>,
     },
     Saved(Box<Saved>),
-    Shutdown,
+    Shutdown(&'static str),
 }
 struct Saved {
     result: Result<ClipMeta>,
     config: Config,
     reply: Option<oneshot::Sender<Response>>,
 }
-struct SetupError {
-    error: anyhow::Error,
-    hardware: bool,
-}
 enum CaptureEvent {
     Ready(u64),
+    Progress(u64),
     Failed(u64, String, bool),
 }
 
@@ -55,6 +56,7 @@ struct Daemon {
     config: Config,
     ring: Arc<Mutex<ring::Ring>>,
     capture: Option<capture::Capture>,
+    capture_lifecycle: Arc<tokio::sync::Mutex<()>>,
     setup: Option<JoinHandle<std::result::Result<capture::Capture, SetupError>>>,
     hotkeys: Option<JoinHandle<()>>,
     overlay: Option<Child>,
@@ -132,21 +134,27 @@ impl Daemon {
             let generation = self.generation;
             let test = self.test;
             let software = self.software || config.video.encoder == EncoderPref::Software;
+            let lifecycle = self.capture_lifecycle.clone();
             self.setup = Some(tokio::spawn(async move {
+                let lifecycle = recovery::capture_guard(lifecycle, CAPTURE_TIMEOUT).await?;
                 let screen = if test {
                     None
                 } else {
-                    Some(portal::screen(&config).await.map_err(|error| SetupError {
+                    Some(portal::screen(&config).await.map_err(|error| SetupError::Capture {
                         error: error.context("ScreenCast portal"),
                         hardware: false,
                     })?)
                 };
-                capture::build(&config, screen, test, software, ring, events, generation).map_err(
-                    |error| SetupError {
+                recovery::media_worker(lifecycle, CAPTURE_TIMEOUT, move |lifecycle| {
+                    capture::build(
+                        &config, screen, test, software, ring, events, generation, lifecycle,
+                    )
+                    .map_err(|error| SetupError::Capture {
                         error,
                         hardware: !software,
-                    },
-                )
+                    })
+                })
+                .await
             }));
         }
         self.state_changed();
@@ -225,12 +233,8 @@ impl Daemon {
     }
     fn save(&mut self, seconds: Option<u32>, reply: Option<oneshot::Sender<Response>>) {
         let result = (|| {
-            anyhow::ensure!(self.saves < 2, "two clips are already being saved");
             let seconds = seconds.unwrap_or(self.config.default_clip_secs());
-            anyhow::ensure!(
-                seconds > 0 && seconds <= 3600,
-                "save length must be between 1 and 3600 seconds"
-            );
+            anyhow::ensure!(seconds > 0, "save length must be at least 1 second");
             let capture = self.capture.as_ref().context("capture is not running")?;
             let snapshot = lock(&self.ring).snapshot(seconds)?;
             Ok((snapshot, capture.codec.clone()))
@@ -360,7 +364,7 @@ impl Daemon {
                     Response::Ok
                 }
                 Request::SetPaused { paused } => {
-                    if self.paused != paused {
+                    if self.paused != paused || (!paused && self.state == CaptureState::Error) {
                         self.paused = paused;
                         self.failures = 0;
                         self.start_capture();
@@ -384,9 +388,7 @@ impl Daemon {
                     Response::Ok
                 }
                 Request::Quit => Response::Ok,
-                Request::Save { .. } => Response::Error {
-                    message: "save request reached the synchronous request handler".into(),
-                },
+                Request::Save { .. } => unreachable!(),
             })
         }
         .await;
@@ -396,8 +398,11 @@ impl Daemon {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    recovery::run(run())
+}
+
+async fn run() -> Result<()> {
     let mut verbose = false;
     let mut test = false;
     let mut show_tray = true;
@@ -439,7 +444,7 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     focus::validate_config(&config)?;
     let mut socket = ipc::Socket::bind()?;
-    if let Err(e) = save::sweep_parts(&config.general.clips_dir, std::time::SystemTime::now()) {
+    if let Err(e) = save::sweep_parts(&config.general.clips_dir) {
         warn!(error = %e, "could not clean up stale partial clips");
     }
     gstreamer::init()?;
@@ -478,6 +483,7 @@ async fn main() -> Result<()> {
         ring: Arc::new(Mutex::new(ring::Ring::new(config.buffer_secs()))),
         config,
         capture: None,
+        capture_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
         setup: None,
         hotkeys: None,
         overlay: None,
@@ -496,8 +502,6 @@ async fn main() -> Result<()> {
         watchdog: None,
         saves: 0,
     };
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     if !test {
         if let Err(error) = portal::prepare_identity() {
             warn!(%error, "portal desktop identity unavailable");
@@ -509,59 +513,12 @@ async fn main() -> Result<()> {
     daemon.bind_hotkeys();
     daemon.start_capture();
     info!(socket = %paths::socket_path().display(), test_source = test, "clipprd ready");
-    loop {
-        tokio::select! {
-            _ = interrupt.recv() => break,
-            _ = terminate.recv() => break,
-            Some(message) = rx.recv() => match message {
-                Message::Request(req, reply) => match *req {
-                    Request::Save { seconds } => daemon.save(seconds, Some(reply)),
-                    req => daemon.request(req, reply).await,
-                },
-                Message::Hotkey { id, activation_token } => match id.as_str() {
-                    "toggle-overlay" => if let Err(e) = daemon.toggle_overlay(activation_token.as_deref()).await { warn!(error = %e, "overlay failed"); },
-                    _ => {
-                        if let Some(seconds) = daemon.config.hotkeys.clip_seconds(&id) {
-                            daemon.save(Some(seconds), None);
-                        }
-                    },
-                },
-                Message::Saved(saved) => {
-                    daemon.saved(*saved);
-                }
-                Message::Shutdown => break,
-            },
-            Some(event) = capture_rx.recv() => match event {
-                CaptureEvent::Ready(generation) if generation == daemon.generation => {
-                    daemon.state = CaptureState::Recording;
-                    daemon.error = None;
-                    daemon.recording_since = Some(Instant::now());
-                    daemon.watchdog = None;
-                    daemon.state_changed();
-                }
-                CaptureEvent::Failed(generation, error, fallback) if generation == daemon.generation => daemon.failed(error, fallback),
-                _ => (),
-            },
-            result = async { match daemon.setup.as_mut() { Some(setup) => setup.await, None => std::future::pending().await } }, if daemon.setup.is_some() => {
-                // Leave setup present until failed() decides whether auto can fall back.
-                match result {
-                    Ok(Ok(capture)) => {
-                        info!(encoder = %capture.encoder, width = capture.width, height = capture.height, "capture pipeline started");
-                        daemon.setup = None;
-                        daemon.capture = Some(capture);
-                        if daemon.state != CaptureState::Recording { daemon.watchdog = Some(Instant::now() + Duration::from_secs(15)); }
-                        daemon.state_changed();
-                    }
-                    Ok(Err(e)) => daemon.failed(format!("{:#}", e.error), e.hardware),
-                    Err(e) => daemon.failed(format!("capture setup failed: {e}"), false),
-                }
-            },
-            _ = deadline(daemon.retry), if daemon.retry.is_some() => daemon.start_capture(),
-            _ = deadline(daemon.watchdog), if daemon.watchdog.is_some() => { let missing_video = lock(&daemon.ring).video.is_empty(); daemon.failed("capture did not produce all enabled streams in 15 seconds".into(), missing_video); },
-            _ = async { match daemon.overlay.as_mut() { Some(child) => child.wait().await, None => std::future::pending().await } }, if daemon.overlay.is_some() => { daemon.overlay.take(); },
-        }
+    let shutdown = capture_loop(&mut daemon, &mut rx, &mut capture_rx).await;
+    match &shutdown {
+        Ok(reason) => info!(reason, "shutting down"),
+        Err(error) => warn!(%error, "restarting unresponsive recorder"),
     }
-    info!("shutting down");
+    let shutdown_limit = Instant::now() + Duration::from_secs(125);
     daemon.stop_capture();
     if let Some(task) = daemon.hotkeys.take() {
         task.abort();
@@ -570,13 +527,12 @@ async fn main() -> Result<()> {
         let _ = child.kill().await;
     }
     if let Some(kwin) = daemon.kwin.take() {
-        kwin.stop().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), kwin.stop()).await;
     }
     // Let cancelled portal futures run their session-close guards before runtime teardown.
     tokio::task::yield_now().await;
     // Finish snapshots already accepted by IPC before exiting. Capture is already
     // stopped, and waiting on the channel costs no wakeups while the muxers work.
-    let shutdown_limit = Instant::now() + Duration::from_secs(125);
     while daemon.saves != 0 {
         match tokio::time::timeout_at(shutdown_limit, rx.recv()).await {
             Ok(Some(Message::Saved(saved))) => daemon.saved(*saved),
@@ -593,10 +549,96 @@ async fn main() -> Result<()> {
         }
     }
     tokio::task::yield_now().await;
+    let teardown_limit = shutdown_limit.min(Instant::now() + Duration::from_secs(5));
+    if tokio::time::timeout_at(teardown_limit, daemon.capture_lifecycle.lock()).await.is_err() {
+        warn!("capture teardown did not finish; ending recorder without waiting for native worker");
+    }
+    tokio::task::yield_now().await;
     server.abort();
     drop(socket);
-    Ok(())
+    shutdown.map(|_| ())
 }
+// Both normal recovery and shutdown stay on the IPC actor. Native calls run on
+// workers, so a stuck driver cannot prevent requests or watchdog deadlines.
+async fn capture_loop(
+    daemon: &mut Daemon,
+    rx: &mut mpsc::Receiver<Message>,
+    capture_rx: &mut mpsc::UnboundedReceiver<CaptureEvent>,
+) -> Result<&'static str> {
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => break Ok("SIGINT"),
+            _ = terminate.recv() => break Ok("SIGTERM"),
+            Some(message) = rx.recv() => match message {
+                Message::Request(req, reply) => match *req {
+                    Request::Save { seconds } => daemon.save(seconds, Some(reply)),
+                    req => daemon.request(req, reply).await,
+                },
+                Message::Hotkey { id, activation_token } => match id.as_str() {
+                    "toggle-overlay" => if let Err(e) = daemon.toggle_overlay(activation_token.as_deref()).await { warn!(error = %e, "overlay failed"); },
+                    _ => {
+                        if let Some(seconds) = daemon.config.hotkeys.clip_seconds(&id) {
+                            daemon.save(Some(seconds), None);
+                        }
+                    },
+                },
+                Message::Saved(saved) => {
+                    daemon.saved(*saved);
+                }
+                Message::Shutdown(reason) => break Ok(reason),
+            },
+            Some(event) = capture_rx.recv() => match event {
+                CaptureEvent::Ready(generation) if generation == daemon.generation => {
+                    daemon.state = CaptureState::Recording;
+                    daemon.error = None;
+                    daemon.recording_since = Some(Instant::now());
+                    daemon.watchdog = Some(Instant::now() + CAPTURE_TIMEOUT);
+                    daemon.state_changed();
+                }
+                CaptureEvent::Progress(generation) if generation == daemon.generation => {
+                    daemon.watchdog = Some(Instant::now() + CAPTURE_TIMEOUT);
+                }
+                CaptureEvent::Failed(generation, error, fallback) if generation == daemon.generation => daemon.failed(error, fallback),
+                _ => (),
+            },
+            result = async { match daemon.setup.as_mut() { Some(setup) => setup.await, None => std::future::pending().await } }, if daemon.setup.is_some() => {
+                // Leave setup present until failed() decides whether auto can fall back.
+                match result {
+                    Ok(Ok(capture)) => {
+                        info!(encoder = %capture.encoder, width = capture.width, height = capture.height, "capture pipeline started");
+                        daemon.setup = None;
+                        daemon.capture = Some(capture);
+                        daemon.watchdog.get_or_insert(Instant::now() + CAPTURE_TIMEOUT);
+                        daemon.state_changed();
+                    }
+                    Ok(Err(SetupError::Capture { error, hardware })) => daemon.failed(format!("{error:#}"), hardware),
+                    Ok(Err(SetupError::Unresponsive(reason))) => {
+                        let error = format!("{reason} in 15 seconds; restarting recorder");
+                        daemon.state = CaptureState::Error;
+                        daemon.error = Some(error.clone());
+                        daemon.state_changed();
+                        break Err(anyhow::anyhow!(error));
+                    }
+                    Err(e) => daemon.failed(format!("capture setup failed: {e}"), false),
+                }
+            },
+            _ = deadline(daemon.retry), if daemon.retry.is_some() => daemon.start_capture(),
+            _ = deadline(daemon.watchdog), if daemon.watchdog.is_some() => {
+                let missing_video = lock(&daemon.ring).video.is_empty();
+                let error = if daemon.state == CaptureState::Recording {
+                    "capture stopped producing encoded streams for 15 seconds"
+                } else {
+                    "capture did not produce all enabled streams in 15 seconds"
+                };
+                daemon.failed(error.into(), missing_video);
+            },
+            _ = async { match daemon.overlay.as_mut() { Some(child) => child.wait().await, None => std::future::pending().await } }, if daemon.overlay.is_some() => { daemon.overlay.take(); },
+        }
+    }
+}
+
 async fn deadline(deadline: Option<Instant>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep_until(deadline).await;

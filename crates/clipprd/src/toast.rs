@@ -56,8 +56,6 @@ async fn launch(clip: &ClipMeta) -> anyhow::Result<bool> {
         .arg("--")
         .arg("Clip saved")
         .arg(&clip.title)
-        .env_remove("XDG_ACTIVATION_TOKEN")
-        .env_remove("DESKTOP_STARTUP_ID")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

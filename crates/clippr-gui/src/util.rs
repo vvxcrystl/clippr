@@ -149,6 +149,20 @@ pub fn toast(text: &str) -> adw::Toast {
     toast
 }
 
+/// A literal toast with a "Show in folder" action button for a produced file.
+pub fn toast_with_folder(widget: &impl IsA<gtk::Widget>, text: &str, path: &std::path::Path) -> adw::Toast {
+    let toast = toast(text);
+    toast.set_button_label(Some("Show in folder"));
+    let weak = widget.upcast_ref::<gtk::Widget>().downgrade();
+    let path = path.to_path_buf();
+    toast.connect_button_clicked(move |_| {
+        if let Some(widget) = weak.upgrade() {
+            show_in_folder(&widget, &path);
+        }
+    });
+    toast
+}
+
 /// Put a clip on the clipboard as a file, so it pastes into chat apps and file managers as an
 /// attachment. Returns false if the clipboard refused it.
 pub fn copy_file(widget: &impl IsA<gtk::Widget>, path: &std::path::Path) -> bool {

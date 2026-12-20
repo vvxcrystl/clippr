@@ -8,8 +8,10 @@ use std::rc::Rc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use clippr_core::clip::ClipMeta;
+use clippr_core::edit::{self, ShareRequest};
 use clippr_core::library::{Library, TrashUnavailable};
 use gtk::{gdk, gio, glib};
+use std::sync::atomic::AtomicBool;
 
 use crate::state::State;
 use crate::util;
@@ -208,11 +210,11 @@ pub fn build(
             let description = cfg.hotkeys.clips.iter().map(|binding| {
                 format!("{} for the last {}", binding.trigger, util::clip_length(binding.seconds))
             }).collect::<Vec<_>>().join(", ");
-            empty.set_description(Some(&glib::markup_escape_text(&if description.is_empty() {
+            empty.set_description(Some(&if description.is_empty() {
                 "Save a clip using the clip button, or add a shortcut in Settings".to_owned()
             } else {
                 format!("Press {description}")
-            })));
+            }));
             let bytes: u64 = (0..total)
                 .filter_map(|i| store.item(i).and_downcast::<glib::BoxedAnyObject>())
                 .map(|o| o.borrow::<ClipMeta>().size_bytes)
@@ -717,6 +719,7 @@ impl ClipCard {
         manage.append(Some("Rename\u{2026}"), Some("card.rename"));
         manage.append(Some("Favorite"), Some("card.favorite"));
         manage.append(Some("Copy file"), Some("card.copy"));
+        manage.append(Some("Copy for Discord (<15 MB)"), Some("card.share-discord"));
         manage.append(Some("Show in folder"), Some("card.folder"));
         let danger = gio::Menu::new();
         danger.append(Some("Move to trash"), Some("card.delete"));
@@ -758,6 +761,43 @@ impl ClipCard {
                 if util::copy_file(card, &ctx.state.library().video_path(&clip)) {
                     ctx.toasts.add_toast(util::toast("Copied clip file"));
                 }
+            }),
+        );
+        add(
+            "share-discord",
+            Box::new(|card, clip, ctx| {
+                let card = card.clone();
+                let ctx = ctx.clone();
+                let lib = ctx.state.library();
+                let working = util::toast("Compressing for Discord\u{2026}");
+                working.set_timeout(0);
+                ctx.toasts.add_toast(working.clone());
+                glib::spawn_future_local(async move {
+                    let req = ShareRequest::for_discord(clip.id);
+                    let result = gio::spawn_blocking(move || {
+                        let cancel = AtomicBool::new(false);
+                        edit::share(&lib, &req, &mut |_| (), &cancel)
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("share export panicked")));
+                    working.dismiss();
+                    match result {
+                        Ok(shared) => {
+                            let copied = util::copy_file(&card, &shared.path);
+                            let msg = if copied {
+                                format!("Copied for Discord ({})", util::size(shared.size_bytes))
+                            } else {
+                                format!("Ready for Discord ({})", util::size(shared.size_bytes))
+                            };
+                            ctx.toasts
+                                .add_toast(util::toast_with_folder(&card, &msg, &shared.path));
+                        }
+                        Err(e) => {
+                            ctx.toasts
+                                .add_toast(util::toast(&format!("Discord export failed: {e}")));
+                        }
+                    }
+                });
             }),
         );
         add("rename", Box::new(|card, clip, ctx| rename_dialog(card, clip, ctx.clone())));
@@ -905,7 +945,6 @@ pub async fn delete_clip(
              Delete it permanently instead? This can't be undone.",
         ),
     );
-    fallback.set_body_use_markup(false);
     fallback.add_response("cancel", "Keep clip");
     fallback.add_response("delete", "Delete permanently");
     fallback.set_response_appearance("delete", adw::ResponseAppearance::Destructive);

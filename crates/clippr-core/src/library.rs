@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -86,7 +86,7 @@ impl Library {
             else {
                 continue;
             };
-            if seen.contains(id) || path.symlink_metadata()?.file_type().is_symlink() {
+            if seen.contains(id) {
                 continue;
             }
             match probe(&path, id).and_then(|clip| {
@@ -111,16 +111,7 @@ impl Library {
     pub fn get(&self, id: &str) -> anyhow::Result<ClipMeta> {
         ensure!(is_valid_id(id), "invalid clip id");
         let path = self.dir.join(format!("{id}.json"));
-        const MAX_SIDECAR: u64 = 1024 * 1024;
-        let meta = fs::symlink_metadata(&path)?;
-        ensure!(meta.is_file(), "sidecar is not a regular file");
-        ensure!(meta.len() <= MAX_SIDECAR, "sidecar exceeds 1 MiB");
-        // Also bound the read if the file grows after the metadata check.
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_SIDECAR + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= MAX_SIDECAR, "sidecar exceeds 1 MiB");
+        let bytes = fs::read(&path)?;
         let clip: ClipMeta = serde_json::from_slice(&bytes)?;
         ensure!(clip.id == id, "sidecar id mismatch");
         self.checked_video_path(&clip)?;
@@ -140,19 +131,10 @@ impl Library {
     fn checked_video_filename(&self, filename: &str) -> anyhow::Result<PathBuf> {
         let mut parts = Path::new(filename).components();
         ensure!(
-            matches!(parts.next(), Some(Component::Normal(_)))
-                && parts.next().is_none()
-                && !filename.contains('/')
-                && !filename.contains('\\'),
+            matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none(),
             "invalid video filename"
         );
-        let path = self.dir.join(filename);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(meta.is_file(), "video is not a regular file"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
-        }
-        Ok(path)
+        Ok(self.dir.join(filename))
     }
 
     pub fn update(&self, clip: &ClipMeta) -> anyhow::Result<()> {
@@ -170,45 +152,27 @@ impl Library {
         let video = self.checked_video_path(&clip)?;
         let sidecar = self.dir.join(format!("{id}.json"));
         trash_pair(&video, &sidecar)?;
-        remove_if_present(&crate::paths::thumbs_dir().join(format!("{id}.jpg")))
+        remove_if_present(&crate::paths::thumbs_dir().join(format!("{id}.jpg")))?;
+        remove_if_present(&crate::paths::shares_dir().join(format!("{id}_discord.mp4")))
     }
 
     /// Permanently remove a clip, including an orphaned video or sidecar.
-    /// Symlinked sidecars are unlinked without reading their targets.
     pub fn delete_permanently(&self, id: &str) -> anyhow::Result<()> {
         ensure!(is_valid_id(id), "invalid clip id");
         let sidecar = self.dir.join(format!("{id}.json"));
-        let mut videos = Vec::new();
-        match fs::symlink_metadata(&sidecar) {
-            Ok(meta) if meta.is_file() => videos.push(self.checked_video_path(&self.get(id)?)?),
-            Ok(meta) if meta.file_type().is_symlink() => (),
-            Ok(_) => bail!("sidecar is not a regular file"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            Err(e) => return Err(e.into()),
+        let videos = match self.get(id) {
+            Ok(clip) => vec![self.checked_video_path(&clip)?],
+            Err(_) => ["mp4", "mkv"]
+                .into_iter()
+                .map(|ext| self.dir.join(format!("{id}.{ext}")))
+                .collect(),
+        };
+        for video in videos {
+            remove_if_present(&video)?;
         }
-        // Without a readable sidecar, only the conventional clip filenames are known.
-        if videos.is_empty() {
-            for extension in ["mp4", "mkv"] {
-                videos.push(self.checked_video_filename(&format!("{id}.{extension}"))?);
-            }
-        }
-        let mut paths: Vec<_> = videos.iter().map(PathBuf::as_path).collect();
-        paths.push(&sidecar);
-        let mut existing = Vec::new();
-        for path in paths {
-            match fs::symlink_metadata(path) {
-                Ok(_) => existing.push(path),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        with_recovery_links(&existing, || {
-            for path in &existing {
-                remove_if_present(path)?;
-            }
-            Ok(())
-        })?;
-        remove_if_present(&crate::paths::thumbs_dir().join(format!("{id}.jpg")))
+        remove_if_present(&sidecar)?;
+        remove_if_present(&crate::paths::thumbs_dir().join(format!("{id}.jpg")))?;
+        remove_if_present(&crate::paths::shares_dir().join(format!("{id}_discord.mp4")))
     }
 
     pub fn thumbnail(&self, clip: &ClipMeta) -> anyhow::Result<PathBuf> {

@@ -2,12 +2,15 @@ use anyhow::{bail, Context};
 use clippr_core::{
     client::Client,
     config::Config,
+    edit::{self, ShareRequest},
     ipc::{CaptureState, Request, Response},
     library::Library,
 };
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 
-const USAGE: &str = "Usage: clippr save [SECONDS] | status | pause | resume | toggle | overlay | open | list [--json] | config path|show | reset-source | quit";
+const USAGE: &str = "Usage: clippr save [SECONDS] | status | pause | resume | toggle | overlay | open | list [--json] | share <ID> [OUTPUT] | config path|show | reset-source | quit";
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -19,6 +22,7 @@ fn main() {
             args.len() == 1 || (args.len() == 2 && args[1].parse::<u32>().is_ok_and(|s| s > 0))
         }
         "list" => args.len() == 1 || (args.len() == 2 && args[1] == "--json"),
+        "share" => args.len() == 2 || args.len() == 3,
         "config" => args.len() == 2 && matches!(args[1].as_str(), "path" | "show"),
         "status" | "pause" | "resume" | "toggle" | "overlay" | "open" | "reset-source" | "quit" => {
             args.len() == 1
@@ -76,6 +80,17 @@ fn run(args: &[String]) -> anyhow::Result<()> {
                     println!("{}\t{:.1}s\t{}", clip.id, clip.duration_secs, clip.title);
                 }
             }
+            return Ok(());
+        }
+        "share" => {
+            let lib = Library::open(Config::load()?.general.clips_dir);
+            let mut req = ShareRequest::for_discord(&args[1]);
+            if let Some(output) = args.get(2) {
+                req.output_path = Some(PathBuf::from(output));
+            }
+            let cancel = AtomicBool::new(false);
+            let result = edit::share(&lib, &req, &mut |_| (), &cancel)?;
+            println!("{}", result.path.display());
             return Ok(());
         }
         _ => (),

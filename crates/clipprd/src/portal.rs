@@ -88,7 +88,6 @@ pub async fn screen(config: &Config) -> Result<Screen> {
         use std::io::Write;
         file.write_all(token.as_bytes())?;
         file.sync_all()?;
-        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
         std::fs::rename(tmp, token_path)?;
     }
     Ok(Screen {
@@ -167,29 +166,20 @@ pub fn prepare_identity() -> Result<()> {
     if !installed {
         let path = data_home.join(relative);
         std::fs::create_dir_all(data_home.join("applications"))?;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                let executable = std::env::current_exe()?
-                    .to_string_lossy()
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"")
-                    .replace('`', "\\`")
-                    .replace('$', "\\$");
-                // A standalone daemon may have no GUI binary. Reuse the packaged
-                // identity, but hide it and give the portal an existing executable.
-                let desktop = include_str!("../../../packaging/dev.clippr.Clippr.desktop")
-                    .replace("Exec=clippr-gui", &format!("Exec=\"{executable}\""));
-                file.write_all(desktop.as_bytes())?;
-                file.write_all(b"NoDisplay=true\n")?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-            Err(e) => return Err(e.into()),
-        }
+        let executable = std::env::current_exe()?
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$");
+        // A standalone daemon may have no GUI binary. Reuse the packaged
+        // identity, but hide it and give the portal an existing executable.
+        let desktop = format!(
+            "{}NoDisplay=true\n",
+            include_str!("../../../packaging/dev.clippr.Clippr.desktop")
+                .replace("Exec=clippr-gui", &format!("Exec=\"{executable}\""))
+        );
+        std::fs::write(path, desktop)?;
     }
     Ok(())
 }

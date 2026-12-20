@@ -1,4 +1,4 @@
-//! Application monitor taps. Only links owned by this client are ever removed;
+//! Hotplug-safe microphone and application taps. Only our own links are removed;
 //! playback links, defaults, device properties and volumes are never modified.
 use std::{
     cell::RefCell,
@@ -15,9 +15,15 @@ use pipewire::{self as pw, properties::properties, proxy::ProxyT, types::ObjectT
 
 type Props = BTreeMap<String, String>;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Input {
+    Game,
+    Voice,
+    Mic,
+}
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Target {
     serial: String,
-    voice: bool,
+    input: Input,
 }
 pub struct ApplicationAudio {
     stop: pw::channel::Sender<()>,
@@ -93,6 +99,8 @@ fn add_tap(
     pipeline: &gst::Pipeline,
     prefix: &str,
     target: &Target,
+    separate_tracks: bool,
+    auto_port_config: bool,
 ) -> Result<Tap> {
     use pw::spa;
     let source = gstreamer_app::AppSrc::builder()
@@ -114,25 +122,40 @@ fn add_tap(
         )
         .build();
     let mixer = pipeline
-        .by_name(if target.voice {
-            "voice_mix"
+        .by_name(if !separate_tracks {
+            "mix"
         } else {
-            "desktop_mix"
+            match target.input {
+                Input::Game => "desktop_mix",
+                Input::Voice => "voice_mix",
+                Input::Mic => "mic_mix",
+            }
         })
         .context("missing source-track mixer")?;
     let pad = mixer
         .request_pad_simple("sink_%u")
         .context("missing mixer input")?;
+    let mut stream_props = properties! {
+        "node.name" => format!("{prefix}{}", target.serial),
+        "node.autoconnect" => "false", "node.dont-reconnect" => "true",
+        "node.passive" => if target.input == Input::Mic { "false" } else { "true" }, "node.dont-move" => "true",
+        "media.type" => "Audio", "media.category" => "Capture", "media.role" => "Production",
+    };
+    if auto_port_config {
+        // Private PipeWire instances without a session manager (tests) need the
+        // adapter to create its own DSP ports. On a real desktop, WirePlumber's
+        // si-audio-adapter owns PortConfig; pre-creating ports lets us link and
+        // start the node before WirePlumber configures it, causing EIO and
+        // wedging WirePlumber's event dispatcher.
+        stream_props.insert(
+            "adapter.auto-port-config",
+            "{ mode = dsp monitor = false position = preserve }",
+        );
+    }
     let stream = pw::stream::StreamRc::new(
         core.clone(),
         "clippr application capture",
-        properties! {
-            "node.name" => format!("{prefix}{}", target.serial),
-            "node.autoconnect" => "false", "node.dont-reconnect" => "true",
-            "node.passive" => "true", "node.dont-move" => "true",
-            "media.type" => "Audio", "media.category" => "Capture", "media.role" => "Production",
-            "adapter.auto-port-config" => "{ mode = dsp monitor = false position = preserve }",
-        },
+        stream_props,
     )?;
     let output = source.clone();
     // No RT_PROCESS: the callback runs on our main loop. Allocation and the
@@ -219,6 +242,7 @@ struct Graph {
     ports: BTreeMap<u32, Props>,
     playback: BTreeMap<u32, (u32, u32)>,
     default_sink: Option<String>,
+    default_source: Option<String>,
     links: BTreeMap<(u32, u32), pw::link::Link>,
     taps: BTreeMap<Target, Tap>,
 }
@@ -229,6 +253,7 @@ impl Graph {
         config: &Audio,
         prefix: &str,
         pipeline: &gst::Pipeline,
+        auto_port_config: bool,
     ) -> Result<()> {
         let default_sink = self
             .nodes
@@ -236,8 +261,32 @@ impl Graph {
             .find(|(_, p)| p.get("node.name") == self.default_sink.as_ref())
             .map(|(&id, _)| id);
         let mut targets = BTreeSet::new();
+        let microphone = config
+            .mic_device
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(self.default_source.as_deref());
         for (&id, props) in &self.nodes {
-            if props.get("media.class").map(String::as_str) != Some("Stream/Output/Audio") {
+            if config.capture_mic
+                && props
+                    .get("media.class")
+                    .is_some_and(|c| c == "Audio/Source" || c == "Audio/Source/Virtual")
+                && microphone.is_some_and(|name| {
+                    props.get("node.name").is_some_and(|n| n == name)
+                        || props.get("object.serial").is_some_and(|s| s == name)
+                })
+            {
+                if let Some(serial) = props.get("object.serial") {
+                    targets.insert(Target {
+                        serial: serial.clone(),
+                        input: Input::Mic,
+                    });
+                }
+            }
+            if !config.separate_tracks
+                || !config.capture_desktop
+                || props.get("media.class").map(String::as_str) != Some("Stream/Output/Audio")
+            {
                 continue;
             }
             // Binary identity is often absent from registry globals (notably
@@ -276,7 +325,7 @@ impl Graph {
                 if let Some(serial) = props.get("object.serial") {
                     targets.insert(Target {
                         serial: serial.clone(),
-                        voice,
+                        input: if voice { Input::Voice } else { Input::Game },
                     });
                 }
             }
@@ -284,8 +333,24 @@ impl Graph {
         self.taps.retain(|target, _| targets.contains(target));
         for target in targets {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.taps.entry(target) {
-                let tap = add_tap(core, pipeline, prefix, entry.key())?;
-                entry.insert(tap);
+                match add_tap(
+                    core,
+                    pipeline,
+                    prefix,
+                    entry.key(),
+                    config.separate_tracks,
+                    auto_port_config,
+                ) {
+                    Ok(tap) => {
+                        entry.insert(tap);
+                    }
+                    Err(error) if entry.key().input == Input::Mic => {
+                        // A source can vanish while its tap is being connected.
+                        // Registry changes will retry; its encoder retains silence.
+                        tracing::warn!(%error, "microphone unavailable; recording silence");
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
         let mut desired = BTreeSet::new();
@@ -322,13 +387,18 @@ impl Graph {
             if self.links.contains_key(&(out, input)) {
                 continue;
             }
-            // Request passive links as well as passive capture nodes. Stock
-            // PipeWire may derive link passivity itself; no server policy is changed.
+            let microphone = self.taps.iter().any(|(target, tap)| {
+                target.input == Input::Mic
+                    && self.ports.get(&input).and_then(|p| number(p, "node.id"))
+                        == Some(tap.stream.node_id())
+            });
+            // App monitors must not activate playback. The mic is an ordinary
+            // active capture so a suspended physical device starts producing data.
             let link = core.create_object::<pw::link::Link>(
                 "link-factory",
                 &properties! {
                     "link.output.port" => out.to_string(), "link.input.port" => input.to_string(),
-                    "link.passive" => "true", "object.linger" => "false",
+                    "link.passive" => if microphone { "false" } else { "true" }, "object.linger" => "false",
                 },
             )?;
             self.links.insert((out, input), link);
@@ -353,6 +423,7 @@ fn monitor(
     ready: mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     pw::init();
+    let auto_port_config = remote.is_some();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = context.connect_rc(remote.map(|remote| properties! { "remote.name" => remote }))?;
@@ -386,10 +457,13 @@ fn monitor(
         let error = error.clone();
         let quit = mainloop.clone();
         Rc::new(move || {
-            if let Err(e) = graph
-                .borrow_mut()
-                .reconcile(&core, &config, &prefix, &pipeline)
-            {
+            if let Err(e) = graph.borrow_mut().reconcile(
+                &core,
+                &config,
+                &prefix,
+                &pipeline,
+                auto_port_config,
+            ) {
                 *error.borrow_mut() = Some(e.to_string());
                 quit.quit();
             }
@@ -475,13 +549,26 @@ fn monitor(
                             .add_listener_local()
                             .property(move |subject, key, _, value| {
                                 if subject == 0
-                                    && (key == Some("default.audio.sink") || key.is_none())
+                                    && (matches!(
+                                        key,
+                                        Some("default.audio.sink" | "default.audio.source")
+                                    ) || key.is_none())
                                 {
-                                    g.borrow_mut().default_sink = value
+                                    let name = value
                                         .and_then(|v| {
                                             serde_json::from_str::<serde_json::Value>(v).ok()
                                         })
                                         .and_then(|v| v["name"].as_str().map(String::from));
+                                    let mut graph = g.borrow_mut();
+                                    match key {
+                                        Some("default.audio.sink") => graph.default_sink = name,
+                                        Some("default.audio.source") => graph.default_source = name,
+                                        _ => {
+                                            graph.default_sink = None;
+                                            graph.default_source = None;
+                                        }
+                                    }
+                                    drop(graph);
                                     changed();
                                 }
                                 0
@@ -579,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn passive_taps_mix_exclude_and_survive_restart() -> Result<()> {
+    fn passive_taps_and_microphone_survive_hotplug() -> Result<()> {
         gst::init()?;
         let root = tempfile::tempdir()?;
         let config = root.path().join("private.conf");
@@ -624,12 +711,14 @@ context.objects = [
             .join("pipewire-0")
             .to_string_lossy()
             .into_owned();
-        let p = gst::parse::launch("audiomixer name=desktop_mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! appsink name=game sync=false audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! desktop_mix. audiomixer name=voice_mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! appsink name=voice sync=false audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! voice_mix.")?.downcast::<gst::Pipeline>().unwrap();
+        let p = gst::parse::launch("audiomixer name=desktop_mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! appsink name=game sync=false audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! desktop_mix. audiomixer name=voice_mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! appsink name=voice sync=false audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! voice_mix. audiomixer name=mic_mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! appsink name=microphone sync=false async=false audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! mic_mix.")?.downcast::<gst::Pipeline>().unwrap();
         let p = Pipeline(p);
+        let microphone = Arc::new(Mutex::new(Vec::<f32>::new()));
         let game = Arc::new(Mutex::new(Vec::<f32>::new()));
         let voice = Arc::new(Mutex::new(Vec::<f32>::new()));
-        for (name, samples) in [("game", game.clone()), ("voice", voice.clone())] {
-            p.0.by_name(name)
+        let collect = |pipeline: &gst::Pipeline, name: &str, samples: Arc<Mutex<Vec<f32>>>| {
+            pipeline
+                .by_name(name)
                 .unwrap()
                 .downcast::<gstreamer_app::AppSink>()
                 .unwrap()
@@ -654,17 +743,25 @@ context.objects = [
                         })
                         .build(),
                 );
+        };
+        for (name, samples) in [
+            ("game", game.clone()),
+            ("voice", voice.clone()),
+            ("microphone", microphone.clone()),
+        ] {
+            collect(&p.0, name, samples);
         }
         p.0.set_state(gst::State::Playing)?;
         let errors = Arc::new(Mutex::new(Vec::new()));
         let error = errors.clone();
-        let capture = ApplicationAudio::start_remote(
-            &p.0,
-            &Audio::default(),
-            123,
-            Some(remote.clone()),
-            move |e| error.lock().unwrap().push(e),
-        )?;
+        let audio = Audio {
+            capture_mic: true,
+            ..Audio::default()
+        };
+        let capture =
+            ApplicationAudio::start_remote(&p.0, &audio, 123, Some(remote.clone()), move |e| {
+                error.lock().unwrap().push(e)
+            })?;
         let app = |name: &str, frequency: u32, rate: u32, channels: u32| -> Result<Pipeline> {
             let p = gst::parse::launch(&format!("audiotestsrc is-live=true volume=0.05 freq={frequency} ! audio/x-raw,format=F32LE,channels={channels},rate={rate} ! pipewiresink name=pw mode=provide"))?.downcast::<gst::Pipeline>().unwrap();
             let sink = p.by_name("pw").unwrap();
@@ -675,6 +772,14 @@ context.objects = [
                 "stream-properties",
                 gst::Structure::builder("props")
                     .field("node.name", name)
+                    .field(
+                        "media.class",
+                        if name == "test_mic" {
+                            "Audio/Source"
+                        } else {
+                            "Stream/Output/Audio"
+                        },
+                    )
                     .field(
                         "application.name",
                         if frequency == 880 {
@@ -701,6 +806,25 @@ context.objects = [
             p.set_state(gst::State::Playing)?;
             Ok(Pipeline(p))
         };
+        let set_source = |name: &str| {
+            assert!(Command::new("pw-metadata")
+                .env("PIPEWIRE_RUNTIME_DIR", root.path())
+                .args([
+                    "-n",
+                    "default",
+                    "0",
+                    "default.audio.source",
+                    &format!("{{\"name\":\"{name}\"}}"),
+                    "Spa:String:JSON"
+                ])
+                .stdout(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        };
+        set_source("test_mic");
+        wait(|| microphone.lock().unwrap().len() > 4096);
+        assert!(amplitude(&microphone.lock().unwrap(), 1100.0) < 0.002);
         let first = app("game1", 440, 44100, 2)?;
         let second = app("game2", 660, 48000, 1)?;
         let discord = app("chat", 880, 48000, 2)?;
@@ -806,7 +930,54 @@ context.objects = [
         for _ in 0..4 {
             drop(app("short-lived-chat", 880, 48000, 2)?);
         }
+        // The same pipeline keeps delivering Game/Voice while a microphone is
+        // absent, appears, disappears, and returns with a new object serial.
+        for _ in 0..2 {
+            let mic = app("test_mic", 1100, 44100, 1)?;
+            link_playback("test_mic");
+            wait(|| amplitude(&microphone.lock().unwrap(), 1100.0) > 0.025);
+            drop(mic);
+            wait(|| amplitude(&microphone.lock().unwrap(), 1100.0) < 0.002);
+            assert!(amplitude(&game.lock().unwrap(), 440.0) > 0.025);
+            assert!(amplitude(&voice.lock().unwrap(), 880.0) > 0.025);
+        }
         drop(capture);
+        // A specifically selected mic must not fall back to a different default.
+        let mic = app("test_mic", 1100, 48000, 2)?;
+        link_playback("test_mic");
+        let mut audio = audio;
+        audio.mic_device = Some("missing_mic".into());
+        let error = errors.clone();
+        let capture =
+            ApplicationAudio::start_remote(&p.0, &audio, 124, Some(remote.clone()), move |e| {
+                error.lock().unwrap().push(e)
+            })?;
+        thread::sleep(Duration::from_millis(150));
+        assert!(amplitude(&microphone.lock().unwrap(), 1100.0) < 0.002);
+        drop(capture);
+        // Non-separated recording routes the same hotplug-safe mic to Mix.
+        let legacy = Pipeline(gst::parse::launch("audiomixer name=mix force-live=true ignore-inactive-pads=true latency=40000000 output-buffer-duration=21333333 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! appsink name=microphone sync=false async=false audiotestsrc is-live=true wave=silence samplesperbuffer=1024 ! audio/x-raw,format=F32LE,rate=48000,channels=2 ! mix.")?.downcast::<gst::Pipeline>().unwrap());
+        let microphone = Arc::new(Mutex::new(Vec::<f32>::new()));
+        collect(&legacy.0, "microphone", microphone.clone());
+        legacy.0.set_state(gst::State::Playing)?;
+        audio.separate_tracks = false;
+        audio.mic_device = Some("test_mic".into());
+        let error = errors.clone();
+        let capture = ApplicationAudio::start_remote(
+            &legacy.0,
+            &audio,
+            125,
+            Some(remote.clone()),
+            move |e| error.lock().unwrap().push(e),
+        )?;
+        wait(|| amplitude(&microphone.lock().unwrap(), 1100.0) > 0.025);
+        drop(mic);
+        wait(|| amplitude(&microphone.lock().unwrap(), 1100.0) < 0.002);
+        let mic = app("test_mic", 1100, 48000, 2)?;
+        link_playback("test_mic");
+        wait(|| amplitude(&microphone.lock().unwrap(), 1100.0) > 0.025);
+        drop(capture);
+        drop(mic);
         assert!(
             errors.lock().unwrap().is_empty(),
             "{:?}",

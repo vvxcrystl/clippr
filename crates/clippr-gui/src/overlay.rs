@@ -333,8 +333,9 @@ pub fn build(app: &adw::Application, state: &Rc<State>) -> adw::ApplicationWindo
         let (apply, syncing) = (apply.clone(), syncing.clone());
         quality.connect_selected_notify(move |d| {
             if !syncing.get() {
-                let q = QUALITIES[d.selected() as usize % QUALITIES.len()].0;
-                apply(Box::new(move |c| c.video.quality = q));
+                if let Some(&(q, _)) = QUALITIES.get(d.selected() as usize) {
+                    apply(Box::new(move |c| c.video.quality = q));
+                }
             }
         });
     }

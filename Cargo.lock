@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "clippr-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clippr-core",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "clippr-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -276,7 +276,7 @@ dependencies = [
 
 [[package]]
 name = "clippr-gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "clippr-toast"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ab_glyph",
  "libc",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "clipprd"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "ashpd",

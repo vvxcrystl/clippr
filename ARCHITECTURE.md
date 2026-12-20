@@ -81,9 +81,11 @@ editor export (`edit.rs`) and IPC client (`client.rs`).
    the common capture timeline. Permanent silence inputs keep both encoders running
    through idle periods, app exits and restarts. Audio samples are copied on the
    non-real-time registry thread; the GPU video path remains untouched. Mic capture
-   uses the default/named `pipewiresrc` source. Pausing destroys taps, links and mixers.
-   With separation disabled, the existing sink-monitor/mic mixer and single encoder
-   remain in use.
+   uses a native tap of the default/named source, with active links to wake the device.
+   Source removal destroys only that tap; its silence-backed mixer keeps encoding,
+   and registry/default-source changes reconnect the mic without restarting video.
+   Pausing destroys taps, links and mixers. With separation disabled, the same mic
+   tap feeds the sink-monitor mixer and single encoder.
 4. **Ring buffer.** A `VecDeque` of encoded samples per stream (`Arc<[u8]>` or `gst::Buffer`,
    PTS, duration, keyframe flag). Encoders output presentation order, so DTS equals PTS;
    enabling reordering would require redesigning discontinuity detection, trimming and muxing.
@@ -130,7 +132,13 @@ editor export (`edit.rs`) and IPC client (`client.rs`).
    log it and rely on the CLI (`clippr save`, `clippr overlay`) bound in the compositor.
 9. **Errors.** Pipeline errors set `CaptureState::Error` + `last_error`, then retry with
    backoff (2s, 5s, 15s, then every 60s). Hardware encoder failure falls back to software
-   only when `encoder = auto`.
+   only when `encoder = auto`. Encoded streams report progress at video keyframes;
+   a 15-second watchdog also detects silent packet stalls. Native startup and
+   teardown run off the IPC actor behind one lifecycle guard. Startup and waiting
+   for the previous capture each have a 15-second deadline, excluding the screen
+   picker. An unresponsive native worker causes a nonzero recorder exit for
+   systemd recovery. Runtime shutdown is bounded so that worker cannot prevent
+   restart. Intentional shutdown exits successfully and logs its source.
 
 ## IPC
 

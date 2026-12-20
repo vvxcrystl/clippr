@@ -135,9 +135,9 @@ fn parse_args() -> Option<Args> {
                 break;
             }
             "--seconds" => {
-                args.seconds = it.next()?.parse().ok().filter(|s: &f32| (0.5..=30.0).contains(s))?
+                args.seconds = it.next()?.parse().ok().filter(|s: &f32| *s > 0.0 && s.is_finite())?
             }
-            "--duration" => args.duration = clean(&it.next()?, 12),
+            "--duration" => args.duration = clean(&it.next()?),
             "--thumbnail" => args.thumbnail = Some(PathBuf::from(it.next()?)),
             "--accent" => args.accent = parse_hex(&it.next()?)?,
             "--light" => args.light = true,
@@ -146,9 +146,8 @@ fn parse_args() -> Option<Args> {
         }
     }
     let mut positional = positional.into_iter();
-    // Keep untrusted text (titles come from window classes) to a sane size.
-    args.title = clean(&positional.next()?, 80);
-    args.detail = clean(&positional.next().unwrap_or_default(), 160);
+    args.title = clean(&positional.next()?);
+    args.detail = clean(&positional.next().unwrap_or_default());
     Some(args)
 }
 
@@ -161,8 +160,8 @@ fn parse_hex(text: &str) -> Option<Rgba> {
     Some([((v >> 16) & 0xff) as f32 / 255.0, ((v >> 8) & 0xff) as f32 / 255.0, (v & 0xff) as f32 / 255.0, 1.0])
 }
 
-fn clean(text: &str, max: usize) -> String {
-    text.chars().filter(|c| !c.is_control()).take(max).collect()
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn main() {
@@ -322,11 +321,6 @@ struct Thumbnail {
 
 impl Thumbnail {
     fn load(path: &std::path::Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        // Thumbnails are small; refuse anything that isn't.
-        if !meta.is_file() || meta.len() > 4 * 1024 * 1024 {
-            return None;
-        }
         let bytes = std::fs::read(path).ok()?;
         let mut decoder = zune_jpeg::JpegDecoder::new(&bytes);
         let rgb = decoder.decode().ok()?;

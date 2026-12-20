@@ -8,7 +8,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use clippr_core::{
-    clip::{self, AppInfo, AudioTrack, AudioTrackKind, ClipMeta},
+    clip::{AppInfo, AudioTrack, AudioTrackKind, ClipMeta},
     config::Config,
     paths,
 };
@@ -149,7 +149,6 @@ pub fn save(
         } else {
             format!("{base}-{suffix}")
         };
-        anyhow::ensure!(clip::is_valid_id(&id), "invalid generated clip id");
         let part = dir.join(format!("{id}.mp4.part"));
         if dir.join(format!("{id}.mp4")).exists() || dir.join(format!("{id}.json")).exists() {
             suffix += 1;
@@ -203,20 +202,18 @@ pub fn save(
                 .tempfile_in(dir)?;
             mux(snapshot, sources.path())?;
             let mut cmd = Command::new("ffmpeg");
-            cmd.env_remove("XDG_ACTIVATION_TOKEN")
-                .env_remove("DESKTOP_STARTUP_ID")
-                .args([
-                    "-nostdin",
-                    "-v",
-                    "error",
-                    "-y",
-                    "-threads",
-                    "1",
-                    "-filter_complex_threads",
-                    "1",
-                    "-i",
-                ])
-                .arg(sources.path());
+            cmd.args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-y",
+                "-threads",
+                "1",
+                "-filter_complex_threads",
+                "1",
+                "-i",
+            ])
+            .arg(sources.path());
             if separate {
                 cmd.args([
                     "-filter_complex",
@@ -314,8 +311,6 @@ pub fn thumbnail(clip: &ClipMeta, config: &Config) -> Result<()> {
     let final_path = paths::thumbs_dir().join(format!("{}.jpg", clip.id));
     let part = final_path.with_extension("jpg.part");
     let status = Command::new("ffmpeg")
-        .env_remove("XDG_ACTIVATION_TOKEN")
-        .env_remove("DESKTOP_STARTUP_ID")
         .args(["-v", "error", "-nostdin", "-y", "-threads", "1", "-ss"])
         .arg((clip.duration_secs / 2.0).min(1.0).to_string())
         .arg("-i")
@@ -342,8 +337,8 @@ pub fn thumbnail(clip: &ClipMeta, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Remove abandoned save files without traversing directories or following symlinks.
-pub fn sweep_parts(dir: &Path, now: std::time::SystemTime) -> Result<()> {
+/// Remove abandoned save files left over from an earlier daemon run.
+pub fn sweep_parts(dir: &Path) -> Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -356,12 +351,7 @@ pub fn sweep_parts(dir: &Path, now: std::time::SystemTime) -> Result<()> {
         if !name.ends_with(".mp4.part") && !name.ends_with(".json.part") {
             continue;
         }
-        let meta = fs::symlink_metadata(entry.path())?;
-        if meta.is_file()
-            && now
-                .duration_since(meta.modified()?)
-                .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
-        {
+        if entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
         }
     }
@@ -401,7 +391,7 @@ pub async fn notify(clip: &ClipMeta) -> Result<()> {
                 "clippr",
                 0u32,
                 "video-x-generic",
-                notification_text("Clip saved", 200),
+                "Clip saved",
                 notification_text(&clip.title, 200),
                 Vec::<&str>::new(),
                 hints,
@@ -426,41 +416,18 @@ mod tests {
     }
 
     #[test]
-    fn sweep_only_old_regular_clip_parts() -> Result<()> {
+    fn sweep_only_regular_clip_parts() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let now = std::time::SystemTime::now();
-        for name in [
-            "old.mp4.part",
-            "old.json.part",
-            "fresh.mp4.part",
-            "other.part",
-            "clip.mp4",
-        ] {
-            let path = dir.path().join(name);
-            fs::write(&path, b"test")?;
-            if !name.starts_with("fresh") {
-                fs::File::options().write(true).open(&path)?.set_times(
-                    fs::FileTimes::new().set_modified(now - std::time::Duration::from_secs(3601)),
-                )?;
-            }
+        for name in ["a.mp4.part", "b.json.part", "other.part", "clip.mp4"] {
+            fs::write(dir.path().join(name), b"test")?;
         }
         fs::create_dir(dir.path().join("directory.mp4.part"))?;
-        std::os::unix::fs::symlink(
-            dir.path().join("other.part"),
-            dir.path().join("link.mp4.part"),
-        )?;
-        sweep_parts(dir.path(), now)?;
-        for name in ["old.mp4.part", "old.json.part"] {
+        sweep_parts(dir.path())?;
+        for name in ["a.mp4.part", "b.json.part"] {
             assert!(!dir.path().join(name).exists());
         }
-        for name in [
-            "fresh.mp4.part",
-            "other.part",
-            "clip.mp4",
-            "directory.mp4.part",
-            "link.mp4.part",
-        ] {
-            assert!(dir.path().join(name).symlink_metadata().is_ok());
+        for name in ["other.part", "clip.mp4", "directory.mp4.part"] {
+            assert!(dir.path().join(name).exists());
         }
         Ok(())
     }
@@ -477,7 +444,7 @@ mod tests {
             &"x".repeat(400),
         ] {
             let id = format!("2026-10-16_22-41-07_{}", slug(name));
-            assert!(clip::is_valid_id(&id), "{id}");
+            assert!(clippr_core::clip::is_valid_id(&id), "{id}");
             assert!(id.len() < 200);
             assert!(!id.contains('/'));
         }

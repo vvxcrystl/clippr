@@ -47,6 +47,11 @@ pub struct Snapshot {
     pub end: u64,
 }
 
+/// Backward PTS jumps larger than this are treated as a genuine timeline reset.
+/// Smaller backward steps (e.g. PipeWire keepalive or audio encoder jitter) are
+/// clamped to keep timestamps monotonic without wiping the replay buffer.
+const DISCONTINUITY_NS: u64 = 2_000_000_000;
+
 impl Ring {
     pub fn new(seconds: u32) -> Self {
         Self {
@@ -74,12 +79,30 @@ impl Ring {
         self.push_stream(packet, caps, if video { None } else { Some(0) });
     }
 
-    pub fn push_stream(&mut self, packet: Packet, caps: &gst::CapsRef, audio: Option<usize>) {
+    pub fn push_stream(&mut self, mut packet: Packet, caps: &gst::CapsRef, audio: Option<usize>) {
         let video = audio.is_none();
-        // A source restart/discontinuity must never leave old codec headers or timestamps.
         let queue = audio.map_or(&self.video, |i| &self.audio[i].packets);
-        if queue.back().is_some_and(|last| packet.pts < last.pts) {
-            self.clear();
+        if let Some(last) = queue.back() {
+            if packet.pts < last.pts {
+                let delta = last.pts - packet.pts;
+                if delta > DISCONTINUITY_NS {
+                    tracing::warn!(
+                        stream = ?audio,
+                        last_pts = last.pts,
+                        pts = packet.pts,
+                        "timeline discontinuity; clearing replay buffer"
+                    );
+                    self.clear();
+                } else {
+                    tracing::debug!(
+                        stream = ?audio,
+                        last_pts = last.pts,
+                        pts = packet.pts,
+                        "clamping minor backward PTS jitter"
+                    );
+                    packet.pts = last.pts;
+                }
+            }
         }
         if video {
             if self.video.is_empty() && !packet.keyframe {
@@ -109,26 +132,48 @@ impl Ring {
     }
 
     pub fn trim(&mut self) {
-        let newest = self.video.back().map(Packet::end).unwrap_or(0).max(
-            self.audio
+        if let Some(video_end) = self.video.back().map(Packet::end) {
+            let cutoff = video_end.saturating_sub(self.limit_ns);
+            let hard_cutoff = video_end.saturating_sub(self.limit_ns.saturating_mul(2));
+            // Keep the keyframe covering `cutoff` so a slightly long GOP never drops
+            // history below the requested clip length, while still capping a broken
+            // encoder that stops emitting keyframes.
+            while let Some(next_keyframe) = self
+                .video
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find_map(|(i, p)| p.keyframe.then_some((i, p.pts)))
+            {
+                if next_keyframe.1 > cutoff {
+                    break;
+                }
+                for _ in 0..next_keyframe.0 {
+                    if let Some(packet) = self.video.pop_front() {
+                        self.bytes -= packet.buffer.size() as u64;
+                    }
+                }
+            }
+            while self
+                .video
+                .front()
+                .is_some_and(|p| p.pts < hard_cutoff || !p.keyframe)
+            {
+                if let Some(packet) = self.video.pop_front() {
+                    self.bytes -= packet.buffer.size() as u64;
+                }
+            }
+        }
+        let audio_cutoff = match self.video.front() {
+            Some(first) => first.pts,
+            None => self
+                .audio
                 .iter()
                 .filter_map(|a| a.packets.back().map(Packet::end))
                 .max()
-                .unwrap_or(0),
-        );
-        let cutoff = newest.saturating_sub(self.limit_ns);
-        // Drop complete GOPs only, but enforce the time bound. Until the next keyframe
-        // arrives the history can briefly be empty instead of growing without bound.
-        while self
-            .video
-            .front()
-            .is_some_and(|p| p.pts < cutoff || !p.keyframe)
-        {
-            if let Some(packet) = self.video.pop_front() {
-                self.bytes -= packet.buffer.size() as u64;
-            }
-        }
-        let audio_cutoff = self.video.front().map(|p| p.pts).unwrap_or(cutoff);
+                .unwrap_or(0)
+                .saturating_sub(self.limit_ns),
+        };
         for audio in &mut self.audio {
             while audio.packets.front().is_some_and(|p| p.pts < audio_cutoff) {
                 if let Some(packet) = audio.packets.pop_front() {
@@ -289,7 +334,7 @@ mod tests {
                 let snap = ring.snapshot(5).unwrap();
                 assert!(snap.video[0].keyframe);
                 assert!(snap.end - snap.start >= 5_000_000_000);
-                assert!(ring.duration() <= config.buffer_secs() as f32);
+                assert!(ring.duration() <= config.buffer_secs() as f32 + 2.0);
                 assert_eq!(
                     ring.bytes,
                     (ring.video.len() + ring.audio.iter().map(|a| a.packets.len()).sum::<usize>())
@@ -334,5 +379,61 @@ mod tests {
         assert!(ring.audio[0].packets.is_empty());
         assert_eq!(ring.bytes, 10);
         assert!(!snap.video.is_empty());
+    }
+
+    #[test]
+    fn clamps_minor_backward_pts_jitter_without_clearing() {
+        gst::init().unwrap();
+        let caps = gst::Caps::new_empty_simple("video/x-h264");
+        let mut ring = Ring::new(33);
+        for frame in 0..70 {
+            ring.push(packet(frame, frame % 4 == 0), &caps, true);
+            ring.push(packet(frame, true), &caps, false);
+        }
+        // Simulate PipeWire keepalive or audio encoder jitter (50 ms backward).
+        let mut jitter_video = packet(69, false);
+        jitter_video.pts -= 50_000_000;
+        ring.push(jitter_video, &caps, true);
+
+        let mut jitter_audio = packet(69, true);
+        jitter_audio.pts -= 50_000_000;
+        ring.push(jitter_audio, &caps, false);
+
+        let snap = ring.snapshot(30).unwrap();
+        assert!(snap.end - snap.start >= 30_000_000_000);
+        assert!(snap.video.windows(2).all(|w| w[1].pts >= w[0].pts));
+        assert!(snap.audio[0].packets.windows(2).all(|w| w[1].pts >= w[0].pts));
+    }
+
+    #[test]
+    fn audio_ahead_of_video_does_not_trim_video_history() {
+        gst::init().unwrap();
+        let caps = gst::Caps::new_empty_simple("video/x-h264");
+        let mut ring = Ring::new(33);
+        for frame in 0..70 {
+            ring.push(packet(frame, frame % 4 == 0), &caps, true);
+            ring.push(packet(frame, true), &caps, false);
+        }
+        // Audio keeps advancing for 5 s while video is idle on a static screen.
+        for frame in 70..80 {
+            ring.push(packet(frame, true), &caps, false);
+        }
+        let snap = ring.snapshot(30).unwrap();
+        assert!(snap.end - snap.start >= 30_000_000_000);
+    }
+
+    #[test]
+    fn long_gop_does_not_drop_below_requested_duration() {
+        gst::init().unwrap();
+        let caps = gst::Caps::new_empty_simple("video/x-h264");
+        let mut ring = Ring::new(30);
+        // 5-second GOPs (every 10 half-second frames).
+        for frame in 0..80 {
+            ring.push(packet(frame, frame % 10 == 0), &caps, true);
+            ring.push(packet(frame, true), &caps, false);
+        }
+        let snap = ring.snapshot(30).unwrap();
+        assert!(snap.video[0].keyframe);
+        assert!(snap.end - snap.start >= 30_000_000_000);
     }
 }

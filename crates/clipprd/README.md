@@ -31,6 +31,19 @@ session. Error retries wait 2, 5, 15, then 60 seconds. Auto encoder mode falls b
 to software H.264 when the hardware pipeline fails. Software mode has a much
 higher CPU cost and does not provide the hardware resource budget.
 
+Startup and teardown run off the IPC thread. Native startup and waiting for the
+previous capture each have a 15-second deadline. Waiting for screen permission
+does not use that deadline. Once capture starts, every enabled encoded stream
+must keep producing packets within 15 seconds. Errors and packet stalls rebuild
+capture with the same retry policy; requests and pause remain responsive.
+
+If a native call never returns, the recorder exits with an error so systemd can
+restart it. The lifecycle guard prevents overlapping encoder sessions during
+recovery. Runtime shutdown also has a deadline, so a stuck worker cannot keep the
+process alive. A standalone launch requires restarting manually after this error.
+Normal Quit/Stop requests still exit successfully and stay stopped. Shutdown logs
+distinguish IPC quit, tray quit, SIGINT, SIGTERM, and a wedged media worker.
+
 Install the binary in `~/.local/bin/clipprd` and the unit from
 `packaging/clipprd.service` in `~/.config/systemd/user/`, then run:
 
@@ -73,6 +86,8 @@ codec comparisons and the VA driver's bitrate overshoot caveat.
 
 ```sh
 CARGO_TARGET_DIR=target/daemon cargo test -p clipprd
+# Focused media-error, packet-stall and blocked-worker regression checks:
+CARGO_TARGET_DIR=target/daemon cargo test -p clipprd recovery
 CARGO_TARGET_DIR=target/daemon cargo clippy -p clipprd --no-deps -- -D warnings
 python3 crates/clipprd/tests/smoke.py target/daemon/release/clipprd
 # After live capture has filled its ring (percentages are of one CPU core):
@@ -84,6 +99,9 @@ VA H.264/HEVC/AV1 and software H.264, decodes each output with ffmpeg, verifies
 keyframes/audio/duration/sidecars/thumbnails, and exercises IPC limits, events,
 live config, pause/resume, source reset, duplicate-instance rejection, overlay
 termination/reaping, and shutdown. It requires the corresponding VA plugins.
+The recovery tests use synthetic software capture, inject a GStreamer I/O error,
+and drop encoded audio while video continues. They check recovery and responsive
+requests, plus bounded startup, teardown waits, and runtime exit.
 
 `--test-source` selects live NV12 color bars (`videotestsrc`) and `audiotestsrc`, skips desktop
 portals/hotkeys/focus tracking, and otherwise uses the same ring/mux/IPC path. Its
@@ -128,9 +146,15 @@ mono, Voice at 96 kb/s stereo. Mix is decoded/mixed/encoded once on the low-prio
 save thread; video and source AAC are copied. All sources share video-aligned ring
 trimming and snapshot boundaries. Export track gains change only the Mix.
 
+Microphones use a native capture tap of the default source (or `mic_device`). A missing
+or disconnected microphone records silence while screen, Game and Voice capture keep
+running. The mic reconnects when its source returns; default-source changes are followed
+unless a specific device was selected. This also applies with separate tracks disabled.
+
 The private PipeWire unit test starts its own server with no hardware/device
 modules. It checks two-app mixing, binary-based WebRTC classification, exclusion,
-mono/rate adaptation, restarts, default changes and playback-link preservation.
+mono/rate adaptation, restarts, default changes, playback-link preservation, and
+microphone absence/unplug/replug in both separate-track and single-mix modes.
 It does not touch the session server. Core media tests explicitly disable VAAPI so
 audio export validation does not schedule GPU work beside a running recorder.
 The smoke script supports `CLIPPR_SMOKE_SOFTWARE_ONLY=1` for the same reason.

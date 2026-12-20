@@ -168,7 +168,7 @@ impl Timeline {
     pub fn delete_selected(&self) -> bool {
         self.edit(|m| {
             let Some(i) = m.selected else { return false };
-            if m.parts.len() <= 1 || i >= m.parts.len() {
+            if m.parts.len() <= 1 {
                 return false;
             }
             m.parts.remove(i);

@@ -24,6 +24,11 @@ pub fn thumbs_dir() -> PathBuf {
     dirs::cache_dir().unwrap_or_else(|| home().join(".cache")).join(APP).join("thumbs")
 }
 
+/// `$XDG_CACHE_HOME/clippr/shares`. Compressed clips prepared for sharing (e.g. Discord).
+pub fn shares_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| home().join(".cache")).join(APP).join("shares")
+}
+
 /// `$XDG_RUNTIME_DIR/clippr.sock`, falling back to the state dir when there is no runtime dir.
 pub fn socket_path() -> PathBuf {
     dirs::runtime_dir().unwrap_or_else(state_dir).join("clippr.sock")

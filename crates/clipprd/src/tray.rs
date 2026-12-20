@@ -70,7 +70,12 @@ async fn run(tx: mpsc::Sender<Message>, events: broadcast::Sender<Event>) -> any
         PathBuf::new()
     });
 
-    let tray = ClipprTray { tx: tx.clone(), status, config, icon_dir };
+    let tray = ClipprTray {
+        tx: tx.clone(),
+        status,
+        config,
+        icon_dir,
+    };
     // Plasma's tray may start after the recorder; keep the item alive and register late.
     let handle = tray.assume_sni_available(true).spawn().await?;
 
@@ -151,12 +156,18 @@ impl ClipprTray {
     }
 
     fn hotkey(&self, id: &str) {
-        self.send(Message::Hotkey { id: id.into(), activation_token: None });
+        self.send(Message::Hotkey {
+            id: id.into(),
+            activation_token: None,
+        });
     }
 
     fn set_paused(&self, paused: bool) {
         let (reply, _) = oneshot::channel();
-        self.send(Message::Request(Box::new(Request::SetPaused { paused }), reply));
+        self.send(Message::Request(
+            Box::new(Request::SetPaused { paused }),
+            reply,
+        ));
     }
 
     fn save(&self, seconds: Option<u32>) {
@@ -232,7 +243,8 @@ impl ksni::Tray for ClipprTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let recording = self.state() == CaptureState::Recording;
-        let paused = self.state() == CaptureState::Paused;
+        let state = self.state();
+        let resume = matches!(state, CaptureState::Paused | CaptureState::Error);
         let mut items = vec![
             StandardItem {
                 label: self.state_line().replace('_', "__"),
@@ -255,14 +267,19 @@ impl ksni::Tray for ClipprTray {
         items.extend([
             MenuItem::Separator,
             StandardItem {
-                label: if paused { "Resume recording" } else { "Pause recording" }.into(),
-                icon_name: if paused {
+                label: match state {
+                    CaptureState::Paused => "Resume recording",
+                    CaptureState::Error => "Retry recording",
+                    _ => "Pause recording",
+                }
+                .into(),
+                icon_name: if resume {
                     "media-playback-start"
                 } else {
                     "media-playback-pause"
                 }
                 .into(),
-                activate: Box::new(move |t: &mut Self| t.set_paused(!paused)),
+                activate: Box::new(move |t: &mut Self| t.set_paused(!resume)),
                 ..Default::default()
             }
             .into(),
@@ -291,7 +308,7 @@ impl ksni::Tray for ClipprTray {
             StandardItem {
                 label: "Quit recorder".into(),
                 icon_name: "application-exit".into(),
-                activate: Box::new(|t: &mut Self| t.send(Message::Shutdown)),
+                activate: Box::new(|t: &mut Self| t.send(Message::Shutdown("tray quit"))),
                 ..Default::default()
             }
             .into(),
@@ -347,6 +364,38 @@ fn escape_markup(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_menu_retries_instead_of_pausing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut tray = ClipprTray {
+            tx,
+            status: Some(Status {
+                version: String::new(),
+                state: CaptureState::Error,
+                buffered_secs: 0.0,
+                buffer_bytes: 0,
+                encoder: None,
+                width: 0,
+                height: 0,
+                fps: 60,
+                last_error: Some("failed".into()),
+            }),
+            config: Config::default(),
+            icon_dir: PathBuf::new(),
+        };
+        let menu = ksni::Tray::menu(&tray);
+        let retry = menu
+            .into_iter()
+            .find_map(|item| match item {
+                MenuItem::Standard(item) if item.label == "Retry recording" => Some(item),
+                _ => None,
+            })
+            .expect("error state needs a retry action");
+        (retry.activate)(&mut tray);
+        assert!(matches!(rx.try_recv(), Ok(Message::Request(req, _))
+            if *req == Request::SetPaused { paused: false }));
+    }
 
     #[test]
     fn icons_embed_the_frame_and_are_valid_xml_ish() {

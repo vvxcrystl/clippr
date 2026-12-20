@@ -71,10 +71,6 @@ impl Editor {
 
     fn apply(self: &Rc<Self>) {
         let new = self.pending.borrow().clone();
-        if let Err(e) = new.hotkeys.validate() {
-            self.toasts.add_toast(util::toast(&e.to_string()));
-            return;
-        }
         let old = self.state.config();
         if new == old {
             return;
@@ -172,8 +168,9 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay) -> gtk::Widget {
     {
         let ed = ed.clone();
         resolution.connect_selected_notify(move |r| {
-            let v = RESOLUTIONS[r.selected() as usize % RESOLUTIONS.len()].0;
-            ed.edit(|c| c.video.resolution = v);
+            if let Some(&(v, _)) = RESOLUTIONS.get(r.selected() as usize) {
+                ed.edit(|c| c.video.resolution = v);
+            }
         });
     }
     load(Box::new({
@@ -187,8 +184,9 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay) -> gtk::Widget {
     {
         let ed = ed.clone();
         fps.connect_selected_notify(move |r| {
-            let v = FRAMERATES[r.selected() as usize % FRAMERATES.len()];
-            ed.edit(|c| c.video.fps = v);
+            if let Some(&v) = FRAMERATES.get(r.selected() as usize) {
+                ed.edit(|c| c.video.fps = v);
+            }
         });
     }
     load(Box::new({
@@ -204,8 +202,9 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay) -> gtk::Widget {
     {
         let ed = ed.clone();
         codec.connect_selected_notify(move |r| {
-            let v = CODECS[r.selected() as usize % CODECS.len()].0;
-            ed.edit(|c| c.video.codec = v);
+            if let Some(&(v, _)) = CODECS.get(r.selected() as usize) {
+                ed.edit(|c| c.video.codec = v);
+            }
         });
     }
     load(Box::new({
@@ -215,15 +214,16 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay) -> gtk::Widget {
 
     let quality = combo("Quality", QUALITIES.iter().map(|q| q.1));
     video.add(&quality);
-    let bitrate = adw::SpinRow::with_range(1000.0, 100_000.0, 500.0);
+    let bitrate = adw::SpinRow::with_range(500.0, 200_000.0, 500.0);
     bitrate.set_title("Bitrate");
     bitrate.set_subtitle("Kilobits per second");
     video.add(&bitrate);
     {
         let ed = ed.clone();
         quality.connect_selected_notify(move |r| {
-            let v = QUALITIES[r.selected() as usize % QUALITIES.len()].0;
-            ed.edit(|c| c.video.quality = v);
+            if let Some(&(v, _)) = QUALITIES.get(r.selected() as usize) {
+                ed.edit(|c| c.video.quality = v);
+            }
         });
     }
     {
@@ -245,8 +245,9 @@ pub fn build(state: &Rc<State>, toasts: &adw::ToastOverlay) -> gtk::Widget {
     {
         let ed = ed.clone();
         encoder.connect_selected_notify(move |r| {
-            let v = ENCODERS[r.selected() as usize % ENCODERS.len()].0;
-            ed.edit(|c| c.video.encoder = v);
+            if let Some(&(v, _)) = ENCODERS.get(r.selected() as usize) {
+                ed.edit(|c| c.video.encoder = v);
+            }
         });
     }
     load(Box::new({
@@ -645,11 +646,7 @@ fn binding_dialog(ed: &Rc<Editor>, parent: &gtk::Button, original: Option<String
         }
     });
     validate();
-    {
-        let validate = validate.clone();
-        trigger.connect_changed(move |_| validate());
-    }
-    seconds.connect_value_notify(move |_| validate());
+    trigger.connect_changed(move |_| validate());
     let ed = ed.clone();
     let parent = parent.clone();
     glib::spawn_future_local(async move {
